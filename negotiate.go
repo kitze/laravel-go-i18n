@@ -5,9 +5,11 @@ import (
 	"fmt"
 	"math"
 	"net/http"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"go.laravel.com/cookie"
@@ -160,6 +162,7 @@ func (d RedirectDecision) Response() *web.Response {
 // Negotiator performs SEO-safe bot-aware locale negotiation, path prefix routing, hreflang
 // generation, and locale cookie management.
 type Negotiator struct {
+	mu               sync.RWMutex
 	redirectEnabled  bool
 	defaultLocale    string
 	supportedLocales []string
@@ -260,17 +263,26 @@ func (n *Negotiator) WithLocalizablePaths(paths ...string) *Negotiator {
 			clean = append(clean, t)
 		}
 	}
+	n.mu.Lock()
 	n.localizablePaths = clean
+	n.mu.Unlock()
 	return n
 }
 
 func (n *Negotiator) WithExtraBotTokens(tokens ...string) *Negotiator {
-	n.extraBotTokens = append([]string(nil), tokens...)
+	cp := append([]string(nil), tokens...)
+	n.mu.Lock()
+	n.extraBotTokens = cp
+	n.mu.Unlock()
 	return n
 }
 
 func (n *Negotiator) WithCountryMapping(countryISO2, locale string) *Negotiator {
-	n.countryMap[strings.ToUpper(strings.TrimSpace(countryISO2))] = NormalizeLocaleCode(locale)
+	key := strings.ToUpper(strings.TrimSpace(countryISO2))
+	val := NormalizeLocaleCode(locale)
+	n.mu.Lock()
+	n.countryMap[key] = val
+	n.mu.Unlock()
 	return n
 }
 
@@ -280,7 +292,9 @@ func (n *Negotiator) WithLanguageAlias(fromTag string, targets ...string) *Negot
 	for _, t := range targets {
 		vals = append(vals, NormalizeLocaleCode(t))
 	}
+	n.mu.Lock()
 	n.languageAliases[key] = vals
+	n.mu.Unlock()
 	return n
 }
 
@@ -327,7 +341,10 @@ func (n *Negotiator) IsLocalizedLocale(raw string) bool {
 
 // IsBot reports whether userAgent identifies a crawler/bot.
 func (n *Negotiator) IsBot(userAgent string) bool {
-	return IsBotWithExtra(userAgent, n.extraBotTokens)
+	n.mu.RLock()
+	extra := n.extraBotTokens
+	n.mu.RUnlock()
+	return IsBotWithExtra(userAgent, extra)
 }
 
 // IsBotRequest reports whether r's User-Agent identifies a crawler/bot.
@@ -352,13 +369,23 @@ func (n *Negotiator) MatchAcceptLanguage(header string) (string, bool) {
 	return "", false
 }
 
+func (n *Negotiator) lookupAlias(key string) ([]string, bool) {
+	n.mu.RLock()
+	targets, ok := n.languageAliases[key]
+	if ok {
+		targets = append([]string(nil), targets...)
+	}
+	n.mu.RUnlock()
+	return targets, ok
+}
+
 func (n *Negotiator) resolveTag(normalizedTag, primary string) (string, bool) {
 	// 1. Exact BCP 47 match.
 	if exact, ok := n.CanonicalLocale(normalizedTag); ok {
 		return exact, true
 	}
 	// 2. Full-tag alias.
-	if targets, ok := n.languageAliases[strings.ToLower(normalizedTag)]; ok {
+	if targets, ok := n.lookupAlias(strings.ToLower(normalizedTag)); ok {
 		for _, target := range targets {
 			if m, ok := n.CanonicalLocale(target); ok {
 				return m, true
@@ -372,7 +399,7 @@ func (n *Negotiator) resolveTag(normalizedTag, primary string) (string, bool) {
 		if m, ok := n.CanonicalLocale(twoPart); ok {
 			return m, true
 		}
-		if targets, ok := n.languageAliases[strings.ToLower(twoPart)]; ok {
+		if targets, ok := n.lookupAlias(strings.ToLower(twoPart)); ok {
 			for _, target := range targets {
 				if m, ok := n.CanonicalLocale(target); ok {
 					return m, true
@@ -385,7 +412,7 @@ func (n *Negotiator) resolveTag(normalizedTag, primary string) (string, bool) {
 		return m, true
 	}
 	// 5. Primary language subtag alias (no/nn -> nb, fil -> tl).
-	if targets, ok := n.languageAliases[primary]; ok {
+	if targets, ok := n.lookupAlias(primary); ok {
 		for _, target := range targets {
 			if m, ok := n.CanonicalLocale(target); ok {
 				return m, true
@@ -401,7 +428,9 @@ func (n *Negotiator) MatchCountry(country string) (string, bool) {
 	if len(code) != 2 || !isASCIIAlpha(code) || code == "XX" || code == "T1" {
 		return "", false
 	}
+	n.mu.RLock()
 	target, ok := n.countryMap[code]
+	n.mu.RUnlock()
 	if !ok {
 		return "", false
 	}
@@ -483,7 +512,10 @@ func (n *Negotiator) ResolveRequestLocale(r *web.Request) string {
 // HasLocalizedEquivalent reports whether pathname matches a configured localizable path pattern.
 func (n *Negotiator) HasLocalizedEquivalent(pathname string) bool {
 	norm := normalizePathname(pathname)
-	for _, pat := range n.localizablePaths {
+	n.mu.RLock()
+	paths := n.localizablePaths
+	n.mu.RUnlock()
+	for _, pat := range paths {
 		p := strings.TrimSpace(pat)
 		if p == "*" || p == "/*" {
 			return true
@@ -527,7 +559,7 @@ func (n *Negotiator) SplitLocalePath(pathname string) LocalePath {
 	if canonical, ok := n.CanonicalLocale(first); ok && !strings.EqualFold(canonical, n.defaultLocale) {
 		inner := "/"
 		if rest != "" {
-			inner = "/" + rest
+			inner = normalizePathname("/" + rest)
 		}
 		return LocalePath{Locale: canonical, Path: inner}
 	}
@@ -547,20 +579,25 @@ func (n *Negotiator) SwitchTarget(pathname, rawQuery, targetLocale string) (stri
 	} else {
 		dest = normalizePathname(pathname)
 	}
-	return appendQuery(dest, rawQuery), nil
+	query := rewriteLocaleQuery(rawQuery, n.queryParam, canonical)
+	return formatRedirectURI(dest, query), nil
 }
 
 // RedirectDecision evaluates whether r should receive an SEO-safe 302 locale redirect.
-// Never redirects bots, non-GET/HEAD requests, non-localizable paths, visitors with a valid
-// locale cookie or explicit query override, or visitors matching defaultLocale.
+// Never redirects bots, non-GET/HEAD requests, already-localized URLs, non-localizable paths,
+// visitors with a valid locale cookie or explicit query override, or visitors matching defaultLocale.
 func (n *Negotiator) RedirectDecision(r *web.Request) RedirectDecision {
-	if !n.redirectEnabled || r == nil {
+	if !n.redirectEnabled || r == nil || r.URL == nil {
 		return RedirectDecision{}
 	}
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
 		return RedirectDecision{}
 	}
-	pathname := r.URL.Path
+	split := n.SplitLocalePath(r.URL.Path)
+	if !strings.EqualFold(split.Locale, n.defaultLocale) {
+		return RedirectDecision{}
+	}
+	pathname := split.Path
 	if !n.HasLocalizedEquivalent(pathname) {
 		return RedirectDecision{}
 	}
@@ -578,7 +615,7 @@ func (n *Negotiator) RedirectDecision(r *web.Request) RedirectDecision {
 		return RedirectDecision{}
 	}
 	target := n.LocalizedPath(detected, pathname)
-	loc := appendQuery(target, r.URL.RawQuery)
+	loc := formatRedirectURI(target, r.URL.RawQuery)
 	return RedirectDecision{
 		ShouldRedirect: true,
 		Locale:         detected,
@@ -605,8 +642,15 @@ func (n *Negotiator) BuildLocaleCookie(locale string) (*http.Cookie, error) {
 
 // RemovalCookie builds an expired cookie clearing the explicit locale preference.
 func (n *Negotiator) RemovalCookie() *http.Cookie {
+	secure := n.cookieSecure ||
+		strings.HasPrefix(strings.ToLower(strings.TrimSpace(n.appURL)), "https://") ||
+		strings.HasPrefix(n.cookieName, "__Secure-") ||
+		strings.HasPrefix(n.cookieName, "__Host-")
 	c := cookie.Forget(n.cookieName)
 	c.Path = "/"
+	c.SameSite = http.SameSiteLaxMode
+	c.HttpOnly = n.cookieHTTPOnly
+	c.Secure = secure
 	return c
 }
 
@@ -704,14 +748,30 @@ func normalizePathname(raw string) string {
 	if trimmed == "" || trimmed == "/" {
 		return "/"
 	}
-	if !strings.HasPrefix(trimmed, "/") {
-		trimmed = "/" + trimmed
-	}
+	trimmed = "/" + strings.TrimLeft(trimmed, "/\\")
 	stripped := strings.TrimRight(trimmed, "/")
 	if stripped == "" {
 		return "/"
 	}
 	return stripped
+}
+
+func formatRedirectURI(targetPath, rawQuery string) string {
+	escapedPath := (&url.URL{Path: targetPath}).EscapedPath()
+	return appendQuery(escapedPath, rawQuery)
+}
+
+func rewriteLocaleQuery(rawQuery, queryParam, canonicalLocale string) string {
+	q := strings.TrimPrefix(strings.TrimSpace(rawQuery), "?")
+	if q == "" || queryParam == "" {
+		return q
+	}
+	vals, err := url.ParseQuery(q)
+	if err != nil || !vals.Has(queryParam) {
+		return q
+	}
+	vals.Set(queryParam, canonicalLocale)
+	return vals.Encode()
 }
 
 func appendQuery(path, rawQuery string) string {

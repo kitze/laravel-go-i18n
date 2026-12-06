@@ -209,8 +209,14 @@ func (m Middleware) Handle(r *web.Request, next web.Next) *web.Response {
 	})
 
 	res := next(r.WithContext(ctx))
-	if res != nil && res.Header != nil && res.Header.Get("Content-Language") == "" {
-		res.Header.Set("Content-Language", activeLocale)
+	if res != nil && res.Header != nil {
+		if res.Header.Get("Content-Language") == "" {
+			res.Header.Set("Content-Language", activeLocale)
+		}
+		if strings.EqualFold(split.Locale, neg.DefaultLocale()) &&
+			!strings.Contains(strings.ToLower(strings.Join(res.Header.Values("Vary"), ",")), "accept-language") {
+			res.Header.Add("Vary", LocaleVaryHeader)
+		}
 	}
 	return res
 }

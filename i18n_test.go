@@ -7,6 +7,8 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync"
 	"testing"
 
 	laravel "go.laravel.com"
@@ -249,5 +251,143 @@ func TestLaravelBotSafeLocaleRedirectAndContextNegotiation(t *testing.T) {
 	_ = json.Unmarshal(recPrefix.Body.Bytes(), &pBody)
 	if recPrefix.Code != http.StatusOK || pBody["locale"] != "de" || pBody["path"] != "/tools/compress" || pBody["title"] != "Hallo" {
 		t.Fatalf("URL prefix negotiation failed: code=%d body=%v", recPrefix.Code, pBody)
+	}
+}
+
+func TestSecurityAuditRegressions(t *testing.T) {
+	t.Parallel()
+
+	// 1. Wildcard localizable path ("/*") must NOT redirect-loop already-localized URLs (/de, /fr).
+	neg := i18n.GIFsDefault().WithLocalizablePaths("/*")
+	reqAlreadyDE := httptest.NewRequest(http.MethodGet, "/de", nil)
+	reqAlreadyDE.Header.Set("Accept-Language", "de-DE,de;q=0.9")
+	if dec := neg.RedirectDecision(web.NewRequest(reqAlreadyDE)); dec.ShouldRedirect {
+		t.Fatalf("already-localized /de must not redirect: %+v", dec)
+	}
+	reqAlreadyFR := httptest.NewRequest(http.MethodGet, "/fr/about", nil)
+	reqAlreadyFR.Header.Set("Accept-Language", "de-DE,de;q=0.9")
+	if dec := neg.RedirectDecision(web.NewRequest(reqAlreadyFR)); dec.ShouldRedirect {
+		t.Fatalf("explicitly prefixed /fr/about must not redirect: %+v", dec)
+	}
+
+	// 2. Open redirect prevention in normalizePathname / SwitchTarget / SplitLocalePath.
+	for _, badPath := range []string{"//evil.example", "/\\evil.example", "/de//evil.example"} {
+		dest, err := neg.SwitchTarget(badPath, "", "en")
+		if err != nil {
+			t.Fatalf("SwitchTarget(%q): %v", badPath, err)
+		}
+		if strings.HasPrefix(dest, "//") || strings.HasPrefix(dest, "/\\") {
+			t.Fatalf("SwitchTarget(%q) produced unsafe protocol-relative target %q", badPath, dest)
+		}
+	}
+	if lp := neg.LocalizedPath("en", "//evil.example"); strings.HasPrefix(lp, "//") {
+		t.Fatalf("LocalizedPath preserved protocol-relative //: %q", lp)
+	}
+
+	// 3. Escaped '?' and '#' in path stay escaped in redirect Location.
+	toolsNeg := i18n.GIFsDefault().WithLocalizablePaths("/tools/*")
+	reqEscaped := httptest.NewRequest(http.MethodGet, "/tools/a%3Fb%23c?x=1", nil)
+	reqEscaped.Header.Set("Accept-Language", "de")
+	decEsc := toolsNeg.RedirectDecision(web.NewRequest(reqEscaped))
+	if !decEsc.ShouldRedirect || decEsc.Location != "/de/tools/a%3Fb%23c?x=1" {
+		t.Fatalf("escaped path redirect = %+v, want Location /de/tools/a%%3Fb%%23c?x=1", decEsc)
+	}
+
+	// 4. SwitchTarget rewrites conflicting locale query parameter (?lang=de -> ?lang=en).
+	if dest, err := neg.SwitchTarget("/de", "lang=de&tab=2", "en"); err != nil || !strings.Contains(dest, "lang=en") || !strings.Contains(dest, "tab=2") {
+		t.Fatalf("SwitchTarget did not rewrite conflicting lang param: (%q, %v)", dest, err)
+	}
+
+	// 5. Single-pass interpolation prevents double-interpolation AND handles UTF-8 punctuation boundaries.
+	cat, err := i18n.CatalogFromMap("en-US", map[string]string{
+		"en":    `{"greeting":"Generic","onlyEn":"Base","items":[{"label":"original"}]}`,
+		"en-US": `{"greeting":"American","tpl":"{a} {b}","self":"{x}","dash":":count—items"}`,
+	})
+	if err != nil {
+		t.Fatalf("CatalogFromMap: %v", err)
+	}
+	if got := cat.T("en-US", "tpl", i18n.Param{Key: "a", Value: "{b}"}, i18n.Param{Key: "b", Value: "secret"}); got != "{b} secret" {
+		t.Fatalf("double interpolation occurred: got %q, want '{b} secret'", got)
+	}
+	if got := cat.T("en-US", "self", i18n.Param{Key: "x", Value: ":x!"}); got != ":x!" {
+		t.Fatalf("self re-interpolation occurred: got %q, want ':x!'", got)
+	}
+	if got := cat.T("en-US", "dash", i18n.Param{Key: "count", Value: "4"}); got != "4—items" {
+		t.Fatalf("UTF-8 punctuation boundary failed: got %q, want '4—items'", got)
+	}
+
+	// 6. Regional default locale en-US is NOT overwritten by primary en in MergedMessages.
+	mergedUS := cat.MergedMessages("en-US")
+	if mergedUS["greeting"] != "American" || mergedUS["onlyEn"] != "Base" {
+		t.Fatalf("MergedMessages(en-US) wrong precedence: %+v", mergedUS)
+	}
+
+	// 7. MergedMessages deep-clones nested slices/maps so caller mutation never leaks.
+	itemsA := mergedUS["items"].([]any)
+	itemsA[0].(map[string]any)["label"] = "mutated"
+	mergedUS2 := cat.MergedMessages("en-US")
+	if got := mergedUS2["items"].([]any)[0].(map[string]any)["label"]; got != "original" {
+		t.Fatalf("MergedMessages leaked mutable slice/map: got %v", got)
+	}
+
+	// 8. In-root symlinks (both relative and absolute) in CatalogFromDir are keyed by entry name.
+	root := t.TempDir()
+	if err := os.WriteFile(filepath.Join(root, "en.json"), []byte(`{"hi":"Hello"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("en.json", filepath.Join(root, "de.json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "en.json"), filepath.Join(root, "fr.json")); err != nil {
+		t.Fatal(err)
+	}
+	dirCat, err := i18n.CatalogFromDir(root, "en")
+	if err != nil {
+		t.Fatalf("CatalogFromDir in-root symlink: %v", err)
+	}
+	if !dirCat.HasLocale("de") || !dirCat.HasLocale("fr") || !dirCat.HasLocale("en") {
+		t.Fatalf("in-root symlinks de.json/fr.json not loaded under entry locale names")
+	}
+
+	// 9. Negotiator concurrent With* + MatchCountry/MatchAcceptLanguage is race-free under -race.
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(2)
+		go func() {
+			defer wg.Done()
+			neg.WithCountryMapping("US", "en")
+			neg.WithLanguageAlias("xx", "de")
+			neg.WithExtraBotTokens("mybot")
+		}()
+		go func() {
+			defer wg.Done()
+			_, _ = neg.MatchCountry("US")
+			_, _ = neg.MatchAcceptLanguage("xx,de;q=0.8")
+			_ = neg.IsBot("mybot")
+		}()
+	}
+	wg.Wait()
+
+	// 10. Non-path negotiated 200 responses include Vary header for shared caches.
+	pkgNoRedir := i18n.New(func(cfg *i18n.Config) {
+		cfg.RedirectEnabled = false
+		cfg.SupportedLocales = "en,de"
+	})
+	appNoRedir := newTestApp(t, nil, laravel.Options{
+		Packages: []laravel.Package{pkgNoRedir},
+		Routes: laravel.Routes{
+			Web: func(route *routing.Router, _ *config.Config) {
+				route.Get("/", func(r *web.Request) *web.Response {
+					return web.Text("ok")
+				})
+			},
+		},
+	})
+	recVary := httptest.NewRecorder()
+	reqVary := httptest.NewRequest(http.MethodGet, "/", nil)
+	reqVary.Header.Set("Accept-Language", "de")
+	appNoRedir.ServeHTTP(recVary, reqVary)
+	if !strings.Contains(strings.ToLower(strings.Join(recVary.Header().Values("Vary"), ",")), "accept-language") {
+		t.Fatalf("negotiated unprefixed response missing Vary header: %v", recVary.Header())
 	}
 }

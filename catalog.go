@@ -4,12 +4,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
 	"sync"
 	"unicode"
+	"unicode/utf8"
 )
 
 var (
@@ -96,6 +98,12 @@ func CatalogFromDir(dir, defaultLocale string) (*MessageCatalog, error) {
 		return nil, err
 	}
 
+	root, err := os.OpenRoot(canonicalRoot)
+	if err != nil {
+		return nil, err
+	}
+	defer root.Close()
+
 	entries, err := os.ReadDir(canonicalRoot)
 	if err != nil {
 		return nil, err
@@ -119,18 +127,29 @@ func CatalogFromDir(dir, defaultLocale string) (*MessageCatalog, error) {
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) || filepath.IsAbs(rel) {
 			return nil, fmt.Errorf("%w: %s", ErrPathEscape, fullPath)
 		}
-		info, err := os.Stat(resolved)
+		info, err := root.Stat(rel)
 		if err != nil {
+			if errors.Is(err, os.ErrPermission) || strings.Contains(err.Error(), "escapes") {
+				return nil, fmt.Errorf("%w: %s: %v", ErrPathEscape, fullPath, err)
+			}
 			return nil, err
 		}
-		if info.IsDir() || !strings.EqualFold(filepath.Ext(resolved), ".json") {
+		if info.IsDir() || !strings.EqualFold(filepath.Ext(name), ".json") {
 			continue
 		}
-		raw, err := os.ReadFile(resolved)
+		f, err := root.Open(rel)
 		if err != nil {
+			if strings.Contains(err.Error(), "escapes") {
+				return nil, fmt.Errorf("%w: %s: %v", ErrPathEscape, fullPath, err)
+			}
 			return nil, err
 		}
-		stem := strings.TrimSuffix(filepath.Base(resolved), filepath.Ext(resolved))
+		raw, readErr := io.ReadAll(f)
+		_ = f.Close()
+		if readErr != nil {
+			return nil, readErr
+		}
+		stem := strings.TrimSuffix(name, filepath.Ext(name))
 		if err := cat.InsertJSON(stem, string(raw)); err != nil {
 			return nil, err
 		}
@@ -212,18 +231,24 @@ func (c *MessageCatalog) MergedMessages(locale string) map[string]any {
 	defer c.mu.RUnlock()
 
 	defKey := strings.ToLower(c.defaultLocale)
-	base := cloneAnyMap(c.locales[defKey])
+	base := make(map[string]any)
+	if defPrimary, _, hasDefSub := strings.Cut(defKey, "-"); hasDefSub {
+		if dpm, ok := c.locales[defPrimary]; ok {
+			deepMerge(base, dpm)
+		}
+	}
+	if dm, ok := c.locales[defKey]; ok {
+		deepMerge(base, dm)
+	}
 
 	norm := strings.ToLower(NormalizeLocaleCode(locale))
-	if primary, _, hasSub := strings.Cut(norm, "-"); hasSub && primary != defKey {
+	if primary, _, hasSub := strings.Cut(norm, "-"); hasSub && primary != defKey && norm != defKey {
 		if pm, ok := c.locales[primary]; ok {
 			deepMerge(base, pm)
 		}
 	}
-	if norm != defKey {
-		if lm, ok := c.locales[norm]; ok {
-			deepMerge(base, lm)
-		}
+	if lm, ok := c.locales[norm]; ok {
+		deepMerge(base, lm)
 	}
 	return base
 }
@@ -301,7 +326,7 @@ func deepMerge(base, overlay map[string]any) {
 			base[k] = cloneAnyMap(ovObj)
 			continue
 		}
-		base[k] = v
+		base[k] = cloneAnyValue(v)
 	}
 }
 
@@ -311,58 +336,99 @@ func cloneAnyMap(src map[string]any) map[string]any {
 	}
 	dst := make(map[string]any, len(src))
 	for k, v := range src {
-		if sub, ok := v.(map[string]any); ok {
-			dst[k] = cloneAnyMap(sub)
-		} else {
-			dst[k] = v
-		}
+		dst[k] = cloneAnyValue(v)
 	}
 	return dst
+}
+
+func cloneAnyValue(v any) any {
+	switch val := v.(type) {
+	case map[string]any:
+		return cloneAnyMap(val)
+	case []any:
+		if val == nil {
+			return []any(nil)
+		}
+		cp := make([]any, len(val))
+		for i, elem := range val {
+			cp[i] = cloneAnyValue(elem)
+		}
+		return cp
+	default:
+		return v
+	}
 }
 
 func interpolate(tmpl string, params []Param) string {
 	if len(params) == 0 {
 		return tmpl
 	}
-	out := tmpl
+	paramMap := make(map[string]string, len(params))
+	colonKeys := make([]string, 0, len(params))
 	for _, p := range params {
-		braceTok := "{" + p.Key + "}"
-		if strings.Contains(out, braceTok) {
-			out = strings.ReplaceAll(out, braceTok, p.Value)
+		if p.Key == "" {
+			continue
 		}
-		colonTok := ":" + p.Key
-		if strings.Contains(out, colonTok) {
-			out = replaceColonPlaceholder(out, colonTok, p.Value)
+		if _, exists := paramMap[p.Key]; !exists {
+			paramMap[p.Key] = p.Value
+			colonKeys = append(colonKeys, p.Key)
 		}
 	}
-	return out
-}
+	if len(paramMap) == 0 {
+		return tmpl
+	}
+	// Sort colon keys longest-first so e.g. :count_max takes precedence over :count.
+	for i := 1; i < len(colonKeys); i++ {
+		for j := i; j > 0 && len(colonKeys[j]) > len(colonKeys[j-1]); j-- {
+			colonKeys[j], colonKeys[j-1] = colonKeys[j-1], colonKeys[j]
+		}
+	}
 
-func replaceColonPlaceholder(input, token, value string) string {
 	var b strings.Builder
-	b.Grow(len(input))
-	rest := input
-	for {
-		idx := strings.Index(rest, token)
-		if idx < 0 {
-			b.WriteString(rest)
-			break
-		}
-		b.WriteString(rest[:idx])
-		after := rest[idx+len(token):]
-		boundaryOK := true
-		if len(after) > 0 {
-			r := rune(after[0])
-			if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
-				boundaryOK = false
+	b.Grow(len(tmpl))
+	for i := 0; i < len(tmpl); {
+		switch tmpl[i] {
+		case '{':
+			if closeIdx := strings.IndexByte(tmpl[i+1:], '}'); closeIdx >= 0 {
+				key := tmpl[i+1 : i+1+closeIdx]
+				if val, ok := paramMap[key]; ok {
+					b.WriteString(val)
+					i += closeIdx + 2
+					continue
+				}
 			}
+			b.WriteByte('{')
+			i++
+		case ':':
+			rest := tmpl[i+1:]
+			matched := false
+			for _, key := range colonKeys {
+				if !strings.HasPrefix(rest, key) {
+					continue
+				}
+				after := rest[len(key):]
+				boundaryOK := true
+				if len(after) > 0 {
+					r, _ := utf8.DecodeRuneInString(after)
+					if unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' {
+						boundaryOK = false
+					}
+				}
+				if boundaryOK {
+					b.WriteString(paramMap[key])
+					i += 1 + len(key)
+					matched = true
+					break
+				}
+			}
+			if !matched {
+				b.WriteByte(':')
+				i++
+			}
+		default:
+			b.WriteByte(tmpl[i])
+			i++
 		}
-		if boundaryOK {
-			b.WriteString(value)
-		} else {
-			b.WriteString(token)
-		}
-		rest = after
 	}
 	return b.String()
 }

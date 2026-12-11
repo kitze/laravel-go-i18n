@@ -198,8 +198,10 @@ func TestLaravelBotSafeLocaleRedirectAndContextNegotiation(t *testing.T) {
 				}
 				route.Get("/", handler)
 				route.Get("/tools/{slug}", handler)
-				route.Get("/{locale}", handler)
-				route.Get("/{locale}/tools/{slug}", handler)
+				for _, loc := range []string{"de", "fr", "ja", "ar"} {
+					route.Get("/"+loc, handler)
+					route.Get("/"+loc+"/tools/{slug}", handler)
+				}
 			},
 		},
 	})

@@ -5,6 +5,8 @@ package i18n
 
 import (
 	"context"
+	"maps"
+	"slices"
 	"strings"
 	"sync"
 
@@ -130,24 +132,34 @@ func (i *I18n) init(cfg Config) error {
 		cat = NewCatalog(defLoc)
 	}
 
-	for loc, raw := range cfg.Messages {
-		if err := cat.InsertJSON(loc, raw); err != nil {
+	keys, err := validateUniqueLocaleKeys(cfg.Messages)
+	if err != nil {
+		return err
+	}
+	for _, loc := range keys {
+		if err := cat.InsertJSON(loc, cfg.Messages[loc]); err != nil {
 			return err
 		}
 	}
 
 	i.mu.Lock()
-	i.cfg = cfg
+	i.cfg = cloneConfig(cfg)
 	i.negotiator = neg
 	i.catalog = cat
 	i.mu.Unlock()
 	return nil
 }
 
+func cloneConfig(cfg Config) Config {
+	cfg.Messages = maps.Clone(cfg.Messages)
+	cfg.ExtraBotTokens = slices.Clone(cfg.ExtraBotTokens)
+	return cfg
+}
+
 func (i *I18n) Config() Config {
 	i.mu.RLock()
 	defer i.mu.RUnlock()
-	return i.cfg
+	return cloneConfig(i.cfg)
 }
 
 func (i *I18n) Negotiator() *Negotiator {
@@ -195,7 +207,11 @@ func (m Middleware) Handle(r *web.Request, next web.Next) *web.Response {
 	}
 
 	activeLocale := neg.ResolveRequestLocale(r)
-	split := neg.SplitLocalePath(r.URL.Path)
+	var reqPath string
+	if r.URL != nil {
+		reqPath = r.URL.Path
+	}
+	split := neg.SplitLocalePath(reqPath)
 	dir := "ltr"
 	if IsRTLLocale(activeLocale) {
 		dir = "rtl"

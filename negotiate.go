@@ -27,6 +27,11 @@ type AcceptLanguageTag struct {
 // ParseAcceptLanguage parses an HTTP Accept-Language header sorted by descending q= weight,
 // preserving header order on ties and discarding zero or invalid weights.
 func ParseAcceptLanguage(header string) []AcceptLanguageTag {
+	accepted, _, _ := parseAcceptLanguage(header)
+	return accepted
+}
+
+func parseAcceptLanguage(header string) (accepted []AcceptLanguageTag, excluded []AcceptLanguageTag, excludeAll bool) {
 	type indexedTag struct {
 		idx int
 		tag AcceptLanguageTag
@@ -37,13 +42,10 @@ func ParseAcceptLanguage(header string) []AcceptLanguageTag {
 	for idx, part := range parts {
 		segments := strings.Split(strings.TrimSpace(part), ";")
 		rawTag := strings.TrimSpace(segments[0])
-		if rawTag == "" || rawTag == "*" {
+		if rawTag == "" {
 			continue
 		}
-		norm := NormalizeLocaleCode(rawTag)
-		if norm == "" || !isValidLocaleTag(norm) {
-			continue
-		}
+
 		quality := float32(1.0)
 		valid := true
 		for _, param := range segments[1:] {
@@ -51,8 +53,13 @@ func ParseAcceptLanguage(header string) []AcceptLanguageTag {
 			if !ok || !strings.EqualFold(strings.TrimSpace(k), "q") {
 				continue
 			}
-			f64, err := strconv.ParseFloat(strings.TrimSpace(v), 32)
-			if err != nil || math.IsNaN(f64) || math.IsInf(f64, 0) || f64 <= 0.0 || f64 > 1.0 {
+			trimmedV := strings.TrimSpace(v)
+			if !isValidHTTPQValue(trimmedV) {
+				valid = false
+				break
+			}
+			f64, err := strconv.ParseFloat(trimmedV, 32)
+			if err != nil || math.IsNaN(f64) || math.IsInf(f64, 0) || f64 < 0.0 || f64 > 1.0 {
 				valid = false
 				break
 			}
@@ -61,14 +68,32 @@ func ParseAcceptLanguage(header string) []AcceptLanguageTag {
 		if !valid {
 			continue
 		}
+
+		if rawTag == "*" {
+			if quality == 0.0 {
+				excludeAll = true
+			}
+			continue
+		}
+
+		norm := NormalizeLocaleCode(rawTag)
+		if norm == "" || !isValidLocaleTag(norm) {
+			continue
+		}
 		primary, _, _ := strings.Cut(norm, "-")
 		primary = strings.ToLower(primary)
 		if primary == "" {
 			continue
 		}
+
+		tag := AcceptLanguageTag{Tag: norm, Primary: primary, Quality: quality}
+		if quality == 0.0 {
+			excluded = append(excluded, tag)
+			continue
+		}
 		indexed = append(indexed, indexedTag{
 			idx: idx,
-			tag: AcceptLanguageTag{Tag: norm, Primary: primary, Quality: quality},
+			tag: tag,
 		})
 	}
 
@@ -88,11 +113,49 @@ func ParseAcceptLanguage(header string) []AcceptLanguageTag {
 		return 0
 	})
 
-	out := make([]AcceptLanguageTag, len(indexed))
+	accepted = make([]AcceptLanguageTag, len(indexed))
 	for i, it := range indexed {
-		out[i] = it.tag
+		accepted[i] = it.tag
 	}
-	return out
+	return accepted, excluded, excludeAll
+}
+
+// isValidHTTPQValue validates RFC 9110 §12.4.2 qvalue syntax:
+// qvalue = ( "0" [ "." 0*3DIGIT ] ) / ( "1" [ "." 0*3("0") ] )
+func isValidHTTPQValue(s string) bool {
+	if len(s) == 0 {
+		return false
+	}
+	switch s[0] {
+	case '0':
+		if len(s) == 1 {
+			return true
+		}
+		if s[1] != '.' || len(s) > 5 {
+			return false
+		}
+		for i := 2; i < len(s); i++ {
+			if s[i] < '0' || s[i] > '9' {
+				return false
+			}
+		}
+		return true
+	case '1':
+		if len(s) == 1 {
+			return true
+		}
+		if s[1] != '.' || len(s) > 5 {
+			return false
+		}
+		for i := 2; i < len(s); i++ {
+			if s[i] != '0' {
+				return false
+			}
+		}
+		return true
+	default:
+		return false
+	}
 }
 
 func isValidLocaleTag(s string) bool {
@@ -361,12 +424,43 @@ func (n *Negotiator) MatchAcceptLanguage(header string) (string, bool) {
 	if strings.TrimSpace(header) == "" {
 		return "", false
 	}
-	for _, entry := range ParseAcceptLanguage(header) {
-		if matched, ok := n.resolveTag(entry.Tag, entry.Primary); ok {
-			return matched, true
+	accepted, excluded, _ := parseAcceptLanguage(header)
+	return n.matchAcceptedTags(accepted, excluded)
+}
+
+func (n *Negotiator) matchAcceptedTags(accepted, excluded []AcceptLanguageTag) (string, bool) {
+	for _, entry := range accepted {
+		matched, exactMatch, ok := n.resolveTagWithSpecificity(entry.Tag, entry.Primary)
+		if !ok {
+			continue
 		}
+		if !exactMatch && n.isLocaleExcluded(matched, excluded) {
+			continue
+		}
+		return matched, true
 	}
 	return "", false
+}
+
+func (n *Negotiator) isLocaleExcluded(candidate string, excluded []AcceptLanguageTag) bool {
+	if len(excluded) == 0 {
+		return false
+	}
+	candLower := strings.ToLower(NormalizeLocaleCode(candidate))
+	for _, excl := range excluded {
+		exclLower := strings.ToLower(excl.Tag)
+		if candLower == exclLower || strings.HasPrefix(candLower, exclLower+"-") {
+			return true
+		}
+		if targets, ok := n.lookupAlias(exclLower); ok {
+			for _, target := range targets {
+				if m, ok := n.CanonicalLocale(target); ok && strings.EqualFold(m, candidate) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 func (n *Negotiator) lookupAlias(key string) ([]string, bool) {
@@ -379,16 +473,16 @@ func (n *Negotiator) lookupAlias(key string) ([]string, bool) {
 	return targets, ok
 }
 
-func (n *Negotiator) resolveTag(normalizedTag, primary string) (string, bool) {
+func (n *Negotiator) resolveTagWithSpecificity(normalizedTag, primary string) (matched string, exact bool, ok bool) {
 	// 1. Exact BCP 47 match.
-	if exact, ok := n.CanonicalLocale(normalizedTag); ok {
-		return exact, true
+	if m, found := n.CanonicalLocale(normalizedTag); found {
+		return m, true, true
 	}
 	// 2. Full-tag alias.
-	if targets, ok := n.lookupAlias(strings.ToLower(normalizedTag)); ok {
+	if targets, found := n.lookupAlias(strings.ToLower(normalizedTag)); found {
 		for _, target := range targets {
 			if m, ok := n.CanonicalLocale(target); ok {
-				return m, true
+				return m, true, true
 			}
 		}
 	}
@@ -396,30 +490,30 @@ func (n *Negotiator) resolveTag(normalizedTag, primary string) (string, bool) {
 	parts := strings.Split(normalizedTag, "-")
 	if len(parts) >= 2 {
 		twoPart := parts[0] + "-" + parts[1]
-		if m, ok := n.CanonicalLocale(twoPart); ok {
-			return m, true
+		if m, found := n.CanonicalLocale(twoPart); found {
+			return m, false, true
 		}
-		if targets, ok := n.lookupAlias(strings.ToLower(twoPart)); ok {
+		if targets, found := n.lookupAlias(strings.ToLower(twoPart)); found {
 			for _, target := range targets {
 				if m, ok := n.CanonicalLocale(target); ok {
-					return m, true
+					return m, false, true
 				}
 			}
 		}
 	}
 	// 4. Primary language subtag direct match.
-	if m, ok := n.CanonicalLocale(primary); ok {
-		return m, true
+	if m, found := n.CanonicalLocale(primary); found {
+		return m, false, true
 	}
 	// 5. Primary language subtag alias (no/nn -> nb, fil -> tl).
-	if targets, ok := n.lookupAlias(primary); ok {
+	if targets, found := n.lookupAlias(primary); found {
 		for _, target := range targets {
 			if m, ok := n.CanonicalLocale(target); ok {
-				return m, true
+				return m, false, true
 			}
 		}
 	}
-	return "", false
+	return "", false, false
 }
 
 // MatchCountry maps an ISO 3166-1 alpha-2 country code to a supported locale, ignoring XX and T1.
@@ -437,12 +531,26 @@ func (n *Negotiator) MatchCountry(country string) (string, bool) {
 	return n.CanonicalLocale(target)
 }
 
-// DetectLocaleFromHeaders negotiates locale from Accept-Language first, falling back to country.
+// DetectLocaleFromHeaders negotiates locale from Accept-Language first, falling back to country
+// unless the country-derived locale was explicitly excluded (q=0) in Accept-Language.
 func (n *Negotiator) DetectLocaleFromHeaders(acceptLanguage, country string) (string, bool) {
-	if loc, ok := n.MatchAcceptLanguage(acceptLanguage); ok {
-		return loc, true
+	var excluded []AcceptLanguageTag
+	var excludeAll bool
+	if strings.TrimSpace(acceptLanguage) != "" {
+		var accepted []AcceptLanguageTag
+		accepted, excluded, excludeAll = parseAcceptLanguage(acceptLanguage)
+		if loc, ok := n.matchAcceptedTags(accepted, excluded); ok {
+			return loc, true
+		}
 	}
-	return n.MatchCountry(country)
+	loc, ok := n.MatchCountry(country)
+	if !ok {
+		return "", false
+	}
+	if excludeAll || n.isLocaleExcluded(loc, excluded) {
+		return "", false
+	}
+	return loc, true
 }
 
 // DetectLocale negotiates locale from r's Accept-Language and country header.
@@ -450,7 +558,10 @@ func (n *Negotiator) DetectLocale(r *web.Request) (string, bool) {
 	if r == nil {
 		return "", false
 	}
-	return n.DetectLocaleFromHeaders(r.Header.Get("Accept-Language"), r.Header.Get(n.countryHeader))
+	return n.DetectLocaleFromHeaders(
+		strings.Join(r.Header.Values("Accept-Language"), ","),
+		r.Header.Get(n.countryHeader),
+	)
 }
 
 // CookieLocale reads and validates the visitor's explicit locale override cookie.
@@ -485,7 +596,7 @@ func (n *Negotiator) QueryLocale(r *web.Request) (string, bool) {
 //  5. Header negotiation (Accept-Language -> CF-IPCountry).
 //  6. Fallback to defaultLocale.
 func (n *Negotiator) ResolveRequestLocale(r *web.Request) string {
-	if r == nil {
+	if r == nil || r.URL == nil {
 		return n.defaultLocale
 	}
 	split := n.SplitLocalePath(r.URL.Path)
@@ -523,6 +634,10 @@ func (n *Negotiator) HasLocalizedEquivalent(pathname string) bool {
 		if prefix, ok := strings.CutSuffix(p, "/*"); ok {
 			normPrefix := normalizePathname(prefix)
 			if norm == normPrefix || strings.HasPrefix(norm, normPrefix+"/") {
+				return true
+			}
+		} else if prefix, ok := strings.CutSuffix(p, "*"); ok {
+			if strings.HasPrefix(norm, normalizePathname(prefix)) {
 				return true
 			}
 		} else if norm == normalizePathname(p) {
@@ -614,8 +729,14 @@ func (n *Negotiator) RedirectDecision(r *web.Request) RedirectDecision {
 	if !ok || strings.EqualFold(detected, n.defaultLocale) {
 		return RedirectDecision{}
 	}
-	target := n.LocalizedPath(detected, pathname)
-	loc := formatRedirectURI(target, r.URL.RawQuery)
+	escapedPath := normalizePathname(r.URL.EscapedPath())
+	var target string
+	if escapedPath == "/" {
+		target = "/" + detected
+	} else {
+		target = "/" + detected + escapedPath
+	}
+	loc := appendQuery(target, r.URL.RawQuery)
 	return RedirectDecision{
 		ShouldRedirect: true,
 		Locale:         detected,
@@ -657,11 +778,11 @@ func (n *Negotiator) RemovalCookie() *http.Cookie {
 // HreflangLinks generates alternate links for every supported locale plus x-default.
 func (n *Negotiator) HreflangLinks(canonicalPath, baseURL string) []HreflangLink {
 	origin := strings.TrimRight(strings.TrimSpace(baseURL), "/")
-	defaultPath := n.LocalizedPath(n.defaultLocale, canonicalPath)
+	defaultPath := formatRedirectURI(n.LocalizedPath(n.defaultLocale, canonicalPath), "")
 	links := make([]HreflangLink, 0, len(n.supportedLocales)+1)
 
 	for _, loc := range n.supportedLocales {
-		locPath := n.LocalizedPath(loc, canonicalPath)
+		locPath := formatRedirectURI(n.LocalizedPath(loc, canonicalPath), "")
 		href := locPath
 		if origin != "" {
 			href = origin + locPath

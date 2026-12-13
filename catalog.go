@@ -6,8 +6,12 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
+	"maps"
 	"os"
 	"path/filepath"
+	"reflect"
+	"slices"
+	"sort"
 	"strings"
 	"sync"
 	"unicode"
@@ -53,13 +57,38 @@ func NewCatalog(defaultLocale string) *MessageCatalog {
 
 // CatalogFromMap loads a MessageCatalog from inline (locale -> JSON string) entries.
 func CatalogFromMap(defaultLocale string, entries map[string]string) (*MessageCatalog, error) {
+	keys, err := validateUniqueLocaleKeys(entries)
+	if err != nil {
+		return nil, err
+	}
 	cat := NewCatalog(defaultLocale)
-	for loc, raw := range entries {
-		if err := cat.InsertJSON(loc, raw); err != nil {
+	for _, loc := range keys {
+		if err := cat.InsertJSON(loc, entries[loc]); err != nil {
 			return nil, err
 		}
 	}
 	return cat, nil
+}
+
+func validateUniqueLocaleKeys(entries map[string]string) ([]string, error) {
+	keys := make([]string, 0, len(entries))
+	for loc := range entries {
+		keys = append(keys, loc)
+	}
+	sort.Strings(keys)
+
+	seen := make(map[string]string, len(keys))
+	for _, loc := range keys {
+		key := strings.ToLower(NormalizeLocaleCode(loc))
+		if key == "" {
+			return nil, fmt.Errorf("%w: locale code must not be empty", ErrInvalidCatalog)
+		}
+		if prev, exists := seen[key]; exists {
+			return nil, fmt.Errorf("%w: duplicate locales %q and %q", ErrInvalidCatalog, prev, loc)
+		}
+		seen[key] = loc
+	}
+	return keys, nil
 }
 
 // CatalogFromFS loads top-level <locale>.json files from an fs.FS (e.g. embed.FS).
@@ -69,16 +98,24 @@ func CatalogFromFS(fsys fs.FS, defaultLocale string) (*MessageCatalog, error) {
 	if err != nil {
 		return nil, err
 	}
+	seen := make(map[string]string)
 	for _, entry := range entries {
 		name := entry.Name()
 		if entry.IsDir() || strings.HasPrefix(name, ".") || !strings.EqualFold(filepath.Ext(name), ".json") {
 			continue
 		}
+		stem := strings.TrimSuffix(name, filepath.Ext(name))
+		key := strings.ToLower(NormalizeLocaleCode(stem))
+		if key != "" {
+			if prev, exists := seen[key]; exists {
+				return nil, fmt.Errorf("%w: duplicate locales %q and %q", ErrInvalidCatalog, prev, stem)
+			}
+			seen[key] = stem
+		}
 		raw, err := fs.ReadFile(fsys, name)
 		if err != nil {
 			return nil, err
 		}
-		stem := strings.TrimSuffix(name, filepath.Ext(name))
 		if err := cat.InsertJSON(stem, string(raw)); err != nil {
 			return nil, err
 		}
@@ -109,6 +146,7 @@ func CatalogFromDir(dir, defaultLocale string) (*MessageCatalog, error) {
 		return nil, err
 	}
 	cat := NewCatalog(defaultLocale)
+	seen := make(map[string]string)
 	for _, entry := range entries {
 		name := entry.Name()
 		if strings.HasPrefix(name, ".") {
@@ -137,6 +175,14 @@ func CatalogFromDir(dir, defaultLocale string) (*MessageCatalog, error) {
 		if info.IsDir() || !strings.EqualFold(filepath.Ext(name), ".json") {
 			continue
 		}
+		stem := strings.TrimSuffix(name, filepath.Ext(name))
+		key := strings.ToLower(NormalizeLocaleCode(stem))
+		if key != "" {
+			if prev, exists := seen[key]; exists {
+				return nil, fmt.Errorf("%w: duplicate locales %q and %q", ErrInvalidCatalog, prev, stem)
+			}
+			seen[key] = stem
+		}
 		f, err := root.Open(rel)
 		if err != nil {
 			if strings.Contains(err.Error(), "escapes") {
@@ -149,7 +195,6 @@ func CatalogFromDir(dir, defaultLocale string) (*MessageCatalog, error) {
 		if readErr != nil {
 			return nil, readErr
 		}
-		stem := strings.TrimSuffix(name, filepath.Ext(name))
 		if err := cat.InsertJSON(stem, string(raw)); err != nil {
 			return nil, err
 		}
@@ -225,30 +270,42 @@ func (c *MessageCatalog) TMap(locale, key string, params map[string]string) stri
 	return c.T(locale, key, list...)
 }
 
+// fallbackOrder returns the deduplicated locale keys from highest to lowest lookup priority:
+// [requested, requestedPrimary, default, defaultPrimary].
+func (c *MessageCatalog) fallbackOrder(locale string) []string {
+	norm := strings.ToLower(NormalizeLocaleCode(locale))
+	defKey := strings.ToLower(c.defaultLocale)
+
+	order := make([]string, 0, 4)
+	add := func(k string) {
+		if k == "" || slices.Contains(order, k) {
+			return
+		}
+		order = append(order, k)
+	}
+
+	add(norm)
+	if primary, _, hasSub := strings.Cut(norm, "-"); hasSub {
+		add(primary)
+	}
+	add(defKey)
+	if defPrimary, _, hasDefSub := strings.Cut(defKey, "-"); hasDefSub {
+		add(defPrimary)
+	}
+	return order
+}
+
 // MergedMessages returns the deep-merged message map for locale overlaid on top of defaultLocale.
 func (c *MessageCatalog) MergedMessages(locale string) map[string]any {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	defKey := strings.ToLower(c.defaultLocale)
+	order := c.fallbackOrder(locale)
 	base := make(map[string]any)
-	if defPrimary, _, hasDefSub := strings.Cut(defKey, "-"); hasDefSub {
-		if dpm, ok := c.locales[defPrimary]; ok {
-			deepMerge(base, dpm)
+	for i := len(order) - 1; i >= 0; i-- {
+		if m, ok := c.locales[order[i]]; ok {
+			deepMerge(base, m)
 		}
-	}
-	if dm, ok := c.locales[defKey]; ok {
-		deepMerge(base, dm)
-	}
-
-	norm := strings.ToLower(NormalizeLocaleCode(locale))
-	if primary, _, hasSub := strings.Cut(norm, "-"); hasSub && primary != defKey && norm != defKey {
-		if pm, ok := c.locales[primary]; ok {
-			deepMerge(base, pm)
-		}
-	}
-	if lm, ok := c.locales[norm]; ok {
-		deepMerge(base, lm)
 	}
 	return base
 }
@@ -263,22 +320,8 @@ func (c *MessageCatalog) lookupRaw(locale, key string) (string, bool) {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 
-	norm := strings.ToLower(NormalizeLocaleCode(locale))
-	if m, ok := c.locales[norm]; ok {
-		if s, found := lookupStringInMap(m, key); found {
-			return s, true
-		}
-	}
-	if primary, _, hasSub := strings.Cut(norm, "-"); hasSub {
-		if m, ok := c.locales[primary]; ok {
-			if s, found := lookupStringInMap(m, key); found {
-				return s, true
-			}
-		}
-	}
-	defKey := strings.ToLower(c.defaultLocale)
-	if norm != defKey {
-		if m, ok := c.locales[defKey]; ok {
+	for _, locKey := range c.fallbackOrder(locale) {
+		if m, ok := c.locales[locKey]; ok {
 			if s, found := lookupStringInMap(m, key); found {
 				return s, true
 			}
@@ -317,6 +360,20 @@ func lookupValueInMap(m map[string]any, key string) (any, bool) {
 }
 
 func deepMerge(base, overlay map[string]any) {
+	// Remove lower-priority literal dotted keys that the overlay supplies via nested lookup,
+	// so literal keys from a fallback locale never shadow higher-priority nested translations.
+	for key := range base {
+		if !strings.Contains(key, ".") {
+			continue
+		}
+		if _, exact := overlay[key]; exact {
+			continue
+		}
+		if _, exists := lookupValueInMap(overlay, key); exists {
+			delete(base, key)
+		}
+	}
+
 	for k, v := range overlay {
 		if ovObj, isOvMap := v.(map[string]any); isOvMap {
 			if baseObj, isBaseMap := base[k].(map[string]any); isBaseMap {
@@ -342,7 +399,15 @@ func cloneAnyMap(src map[string]any) map[string]any {
 }
 
 func cloneAnyValue(v any) any {
+	if v == nil {
+		return nil
+	}
 	switch val := v.(type) {
+	case string, bool,
+		int, int8, int16, int32, int64,
+		uint, uint8, uint16, uint32, uint64, uintptr,
+		float32, float64:
+		return v
 	case map[string]any:
 		return cloneAnyMap(val)
 	case []any:
@@ -354,8 +419,59 @@ func cloneAnyValue(v any) any {
 			cp[i] = cloneAnyValue(elem)
 		}
 		return cp
+	case []string:
+		return slices.Clone(val)
+	case map[string]string:
+		return maps.Clone(val)
 	default:
-		return v
+		rv := reflect.ValueOf(v)
+		switch rv.Kind() {
+		case reflect.Slice:
+			if rv.IsNil() {
+				return v
+			}
+			cp := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
+			for i := 0; i < rv.Len(); i++ {
+				item := rv.Index(i)
+				if !item.CanInterface() {
+					cp.Index(i).Set(item)
+					continue
+				}
+				cloned := cloneAnyValue(item.Interface())
+				if cloned == nil {
+					cp.Index(i).Set(reflect.Zero(rv.Type().Elem()))
+				} else if cv := reflect.ValueOf(cloned); cv.Type().AssignableTo(rv.Type().Elem()) {
+					cp.Index(i).Set(cv)
+				} else {
+					cp.Index(i).Set(item)
+				}
+			}
+			return cp.Interface()
+		case reflect.Map:
+			if rv.IsNil() {
+				return v
+			}
+			cp := reflect.MakeMapWithSize(rv.Type(), rv.Len())
+			iter := rv.MapRange()
+			for iter.Next() {
+				val := iter.Value()
+				if !val.CanInterface() {
+					cp.SetMapIndex(iter.Key(), val)
+					continue
+				}
+				cloned := cloneAnyValue(val.Interface())
+				if cloned == nil {
+					cp.SetMapIndex(iter.Key(), reflect.Zero(rv.Type().Elem()))
+				} else if cv := reflect.ValueOf(cloned); cv.Type().AssignableTo(rv.Type().Elem()) {
+					cp.SetMapIndex(iter.Key(), cv)
+				} else {
+					cp.SetMapIndex(iter.Key(), val)
+				}
+			}
+			return cp.Interface()
+		default:
+			return v
+		}
 	}
 }
 
